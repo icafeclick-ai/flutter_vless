@@ -1,6 +1,7 @@
 package com.github.tfox.flutter_vless.xray.core
 
 import android.app.Service
+import android.util.Log
 import android.content.Context
 import android.content.Intent
 import com.github.tfox.flutter_vless.xray.dto.XrayConfig
@@ -631,21 +632,34 @@ object XrayCoreManager {
         certificateAssetsDirectory: String? = null): Long {
         var process: Process? = null
         var outputReader: Thread? = null
+        val probeId = UUID.randomUUID().toString().take(8)
+        val probeStartedNanos = System.nanoTime()
+        fun trace(stage: String) {
+            val elapsedMs = (System.nanoTime() - probeStartedNanos) / 1_000_000
+            Log.i("ClickBoXPingTrace", "probe=$probeId stage=$stage elapsedMs=$elapsedMs thread=${Thread.currentThread().name}")
+        }
         val file = File(context.noBackupFilesDir, "delay-${UUID.randomUUID()}.json")
         val readiness = StartupReadiness(isCurrent = { process?.isAlive != false })
+        trace("entered")
         fun event(event: XrayDiagnosticsStore.Event, value: Long? = null) =
             XrayDiagnosticsStore.event(context.filesDir, event, value = value)
         return try {
             readiness.check()
             event(XrayDiagnosticsStore.Event.DELAY_ALLOCATING_PORTS)
+            trace("reserve_ports_start")
             val credentials = LocalProxyCredentials.generate()
             var socksPort = 0
             val builder = DelayProbePortAllocator.reserve().use { ports ->
                 readiness.check()
                 event(XrayDiagnosticsStore.Event.DELAY_PORTS_RESERVED)
+                trace("ports_reserved")
+                trace("build_config_start")
                 val (json, selectedPort) = buildDelayConfigJson(configJson, ports.socksPort, context.noBackupFilesDir, credentials,
                     certificateAssetsDirectory)
+                trace("build_config_done")
+                trace("managed_capability_start")
                 check(managedServicesAllowed(context, json.toString(), false, geoAssetsDirectory)) { "Managed service runtime capability is unavailable" }
+                trace("managed_capability_done")
                 readiness.check()
                 socksPort = selectedPort
                 file.writeText(json.toString())
@@ -653,27 +667,38 @@ object XrayCoreManager {
                     "run", "-config", file.absolutePath).directory(context.noBackupFilesDir).redirectErrorStream(true).also {
                     Utilities.configureXrayAssets(context, it.environment(), geoAssetsDirectory)
                     event(XrayDiagnosticsStore.Event.DELAY_CONFIG_READY)
+                    trace("process_builder_ready")
                 }
             }
             // Core cannot inherit these listeners. Release both immediately before
             // launch; another process can still win the unavoidable bind handoff race.
             readiness.check()
+            trace("process_start_begin")
             val child = builder.start()
             process = child
+            trace("process_start_returned")
             event(XrayDiagnosticsStore.Event.DELAY_CORE_STARTED)
             outputReader = drain(child)
             event(XrayDiagnosticsStore.Event.DELAY_MEASURING)
+            trace("socks_http_measure_begin")
             var delay = -1L
             // Only a refused local listener can be retried while Core binds.
             // Remote TLS/HTTP failures do not allocate twenty new timeout budgets.
             readiness.authenticated {
                 delay = AuthenticatedSocksClient.measure(socksPort, credentials, url, readiness)
             }
+            trace("socks_http_measure_done")
             event(XrayDiagnosticsStore.Event.DELAY_COMPLETE)
             delay
-        } catch (_: Exception) { event(XrayDiagnosticsStore.Event.DELAY_FAILED); -1 } finally {
+        } catch (error: Exception) {
+            trace("failed_${error.javaClass.simpleName}")
+            event(XrayDiagnosticsStore.Event.DELAY_FAILED)
+            -1
+        } finally {
+            trace("cleanup_begin")
             val deadlineClosed = runCatching { readiness.close() }.isSuccess
             val childClosed = DelayProbeCleanup.cleanup(process, file, outputReader = outputReader)
+            trace("cleanup_done")
             if (!deadlineClosed || !childClosed) event(XrayDiagnosticsStore.Event.DELAY_CLEANUP_FAILED)
         }
     }
