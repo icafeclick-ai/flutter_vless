@@ -54,6 +54,9 @@ import java.util.concurrent.Executors
 class FlutterVlessPlugin : FlutterPlugin, ActivityAware, PluginRegistry.ActivityResultListener, MethodChannel.MethodCallHandler {
 
     private val executor = Executors.newSingleThreadExecutor()
+    // Delay probes must not share the serial control executor: each probe starts
+    // an isolated Xray process, and this bounded pool enables real parallel tests.
+    private val pingExecutor = Executors.newFixedThreadPool(10)
     private lateinit var vpnControlMethod: MethodChannel
     private lateinit var vpnStatusEvent: EventChannel
     private var vpnStatusSink: EventChannel.EventSink? = null
@@ -311,7 +314,7 @@ class FlutterVlessPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
                     return
                 }
                 
-                executor.execute {
+                pingExecutor.execute {
                     val delay = XrayCoreManager.getServerDelay(currentActivity, configJson, url, geoAssetsDirectory, certificateAssetsDirectory)
                     currentActivity.runOnUiThread {
                         result.success(delay)
@@ -484,6 +487,7 @@ class FlutterVlessPlugin : FlutterPlugin, ActivityAware, PluginRegistry.Activity
         // A detached engine has no consumer for queued probes. Interrupt active
         // delay work so its owned sockets, Core and private file are reaped.
         executor.shutdownNow()
+        pingExecutor.shutdownNow()
     }
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
